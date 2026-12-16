@@ -13,18 +13,36 @@
 //
 // Sesli / görüntülü görüşme: ses ve görüntü kişiler arasında doğrudan (WebRTC, eşler arası) gider; sunucu
 // sadece kimin görüşmede olduğunu tutar ve bağlantı kurmak için gereken kısa mesajları ("signal") iletir.
+// Doğrudan bağlantıya izin vermeyen ağlar için bir TURN sunucusu ayarlanabilir (TURN_URLS, TURN_USERNAME,
+// TURN_CREDENTIAL ortam değişkenleri); sunucu bunu odadaki herkese verir.
+//
+// Davet linki: /katil/ODA sayfası. Eklentisi kurulu biri tıklayınca odaya katılır ve odayı kuranın açık
+// olduğu video sayfasına gelir (her üye hangi sayfada olduğunu bildirir: "page").
+// Silinen mesaj 2 dakika içinde geri alınabilir (metni o süre boyunca sadece bellekte tutulur).
 const http = require('http');
 const { WebSocketServer } = require('ws');
+const VERSION = require('./package.json').version;
 
 const PORT = process.env.PORT || 8080;
 const MAX_ROOM_SIZE = 20;
 const MAX_CALL_SIZE = 8;   // herkes herkese doğrudan bağlanır; daha kalabalıkta ev internetleri zorlanır
 const HISTORY_SIZE = 1000;
+const UNDO_MS = Number(process.env.BBWATCH_UNDO_MS) || 120000; // silinen mesaj bu süre içinde geri alınabilir
+
+// TURN (isteğe bağlı): TURN_URLS="turn:a.example.com:3478,turns:a.example.com:443"
+const ICE = (() => {
+  const urls = String(process.env.TURN_URLS || '').split(/[\s,]+/).filter((u) => /^turns?:/i.test(u));
+  if (!urls.length) return [];
+  const out = { urls };
+  if (process.env.TURN_USERNAME) out.username = process.env.TURN_USERNAME;
+  if (process.env.TURN_CREDENTIAL) out.credential = process.env.TURN_CREDENTIAL;
+  return [out];
+})();
 // wait: birinin videosu 3 sn'den uzun takıldı, herkes onu bekliyor (durur)
 // resume: takılan kişinin videosu yüklendi, herkes birlikte devam eder
 const ACTIONS = new Set(['play', 'pause', 'seek', 'sync', 'tick', 'wait', 'resume']);
 const LOGGED_ACTIONS = new Set(['play', 'pause', 'seek', 'sync', 'wait', 'resume']);
-const VIDEO_STATES = new Set(['syncing', 'buffering', 'synced', 'ok']);
+const VIDEO_STATES = new Set(['syncing', 'buffering', 'synced', 'ok', 'ad']);
 const DEFAULT_COLOR = '#ff4d6d';
 // Tek bir emoji (ten rengi, birleşik emoji 👨‍👩‍👧 ve ❤️ gibi varyantlar dahil)
 const ONE_EMOJI = /^\p{Extended_Pictographic}(?:️|\p{Emoji_Modifier})?(?:‍\p{Extended_Pictographic}(?:️|\p{Emoji_Modifier})?)*$/u;
@@ -36,9 +54,64 @@ let nextMsgId = 1;
 // Mesaj numaraları sunucu yeniden başlasa da çakışmasın diye açılış anı eklenir.
 const BOOT = Date.now().toString(36);
 
+const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+// Davet sayfası: eklentisi kurulu olanı odaya katar (eklenti sayfadaki bilgiyi okur), kurulu olmayana ne
+// yapacağını anlatır. Sayfada hiç betik yoktur.
+function invitePage(code) {
+  const room = rooms.get(code);
+  const info = { v: 1, room: code, open: !!room, count: room ? room.clients.size : 0, url: '', title: '', host: null };
+  if (room) {
+    const clients = [...room.clients];
+    const owner = clients.find((c) => c.cid && c.cid === room.creatorCid) || clients[0];
+    const withPage = [owner, ...clients].find((c) => c && c.page);
+    if (owner) info.host = { name: owner.name, avatar: owner.avatar, color: owner.color };
+    if (withPage) { info.url = withPage.page.url; info.title = withPage.page.title; }
+  }
+  let site = '';
+  try { site = info.url ? new URL(info.url).hostname.replace(/^www\./, '') : ''; } catch (e) {}
+  const json = JSON.stringify(info).replace(/</g, '\\u003c');
+  const who = info.host ? `<span class="av" style="background:${esc(info.host.color)}">${esc(info.host.avatar)}</span> <b>${esc(info.host.name)}</b> seni izlemeye çağırıyor` : 'BBwatch odasına davet';
+  const body = info.open ? `
+    <h1>${who}</h1>
+    <p class="room">Oda <b>${esc(code)}</b> · ${info.count} kişi</p>
+    ${info.url ? `<p class="film">🎬 ${esc(info.title || site)}<br><small>${esc(site)}</small></p>` : '<p class="film">Odayı kuran şu an bir video sayfasında değil.</p>'}
+    <p class="wait">BBwatch eklentin kuruluysa birkaç saniye içinde odaya katılıyorsun…</p>
+    <div class="box">
+      <b>Eklenti kurulu değil mi?</b>
+      <ol><li>Odayı kuran arkadaşından <b>BBwatch-eklenti.zip</b>'i iste ve kur (README'de adım adım).</li>
+      <li>Bu linke tekrar tıkla.</li></ol>
+      ${info.url ? `<a class="btn" href="${esc(info.url)}" rel="noreferrer">Videonun sayfasını aç</a>` : ''}
+    </div>` : `
+    <h1>Bu oda şu an kapalı</h1>
+    <p>Odada kimse kalmamış olabilir. Odayı kuran arkadaşından yeni bir davet linki iste.</p>`;
+  return `<!DOCTYPE html><html lang="tr" data-bbwatch="invite"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<title>BBwatch daveti · ${esc(code)}</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#121218;color:#eee;font:16px system-ui,'Segoe UI',sans-serif}
+main{max-width:460px;padding:28px;text-align:center}.logo{font-weight:800;font-size:22px;margin-bottom:18px}.logo span{color:#ff4d6d}
+h1{font-size:21px;line-height:1.5}.av{display:inline-flex;width:38px;height:38px;border-radius:50%;align-items:center;justify-content:center;font-size:22px;vertical-align:middle}
+.room{color:#9aa}.film{background:#1f1f29;border-radius:10px;padding:12px}.film small{color:#9aa}.wait{color:#06d6a0}
+.box{margin-top:22px;border-top:1px solid #2a2a36;padding-top:14px;text-align:left;font-size:14px;color:#bbb}
+.btn{display:inline-block;margin-top:6px;padding:10px 14px;border-radius:8px;background:#2a2a36;color:#fff;text-decoration:none}</style></head>
+<body><main><div class="logo">BB<span>watch</span></div>${body}</main>
+<script type="application/json" id="bbwatch-invite">${json}</script></body></html>`;
+}
+
 const server = http.createServer((req, res) => {
+  const path = (req.url || '/').split('?')[0];
+  const m = /^\/(?:katil|j)\/([A-Za-z0-9]{3,12})\/?$/.exec(path);
+  if (m && (req.method === 'GET' || req.method === 'HEAD')) {
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    });
+    res.end(req.method === 'HEAD' ? '' : invitePage(m[1].toUpperCase()));
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('BBwatch sunucusu calisiyor');
+  res.end(`BBwatch sunucusu calisiyor · surum ${VERSION}`);
 });
 // Görüşme kurulurken giden bağlantı tarifleri (SDP) birkaç KB olabilir.
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
@@ -197,7 +270,7 @@ wss.on('connection', (ws) => {
         return;
       }
       if (!room) {
-        room = { clients: new Set(), leader: null, history: [], owners: new Map(), call: new Map() };
+        room = { clients: new Set(), leader: null, history: [], owners: new Map(), call: new Map(), trash: new Map(), creatorCid: cid };
         rooms.set(code, room);
       }
       ws.cid = cid;
@@ -209,10 +282,18 @@ wss.on('connection', (ws) => {
       room.clients.add(ws);
       if (room.leader == null || (old && room.leader === old.id)) room.leader = ws.id;
 
-      send(ws, { type: 'welcome', me: profileOf(ws), room: code });
+      send(ws, { type: 'welcome', me: profileOf(ws), room: code, version: VERSION, ice: ICE });
       if (room.history.length) {
         const mine = ownerKey(ws);
-        send(ws, { type: 'history', messages: room.history.map((h) => (room.owners.get(h.id) === mine ? { ...h, mine: true } : h)) });
+        const now = Date.now();
+        send(ws, {
+          type: 'history',
+          messages: room.history.map((h) => {
+            if (room.owners.get(h.id) !== mine) return h;
+            const t = h.deleted && room.trash.get(h.id);
+            return t ? { ...h, mine: true, undoMs: Math.max(0, UNDO_MS - (now - t.at)) } : { ...h, mine: true };
+          }),
+        });
       }
       systemLine(room, profileOf(ws), old || m.rejoin ? 'yeniden bağlandı' : 'odaya katıldı');
       sendMembers(room);
@@ -238,7 +319,7 @@ wss.on('connection', (ws) => {
         ws.avatar = avatar;
         ws.color = color;
         ws.name = name;
-        send(ws, { type: 'welcome', me: profileOf(ws), room: ws.roomCode });
+        send(ws, { type: 'welcome', me: profileOf(ws), room: ws.roomCode, version: VERSION, ice: ICE });
         const parts = [];
         if (name !== before.name) parts.push(`ismini "${name}" olarak`);
         if (avatar !== before.avatar) parts.push(`emojisini ${avatar} olarak`);
@@ -269,6 +350,10 @@ wss.on('connection', (ws) => {
         const target = findChat(room, m.id);
         if (!target || target.deleted || room.owners.get(target.id) !== ownerKey(ws)) return;
         if (!allow(ws, 'delete', 10, 10000)) return;
+        // Yanlışlıkla silindiyse geri alınabilsin: metin kısa bir süre sadece bellekte tutulur.
+        const timer = setTimeout(() => room.trash.delete(target.id), UNDO_MS);
+        if (timer.unref) timer.unref();
+        room.trash.set(target.id, { text: target.text, reply: target.reply, at: Date.now(), timer });
         delete target.text;
         delete target.reply;
         target.deleted = true;
@@ -276,7 +361,37 @@ wss.on('connection', (ws) => {
         for (const h of room.history) {
           if (h.reply && h.reply.id === target.id) h.reply = { id: target.id, from: target.from, deleted: true };
         }
-        broadcast(room, { type: 'deleted', id: target.id, by: profileOf(ws) });
+        broadcast(room, { type: 'deleted', id: target.id, by: profileOf(ws), undoMs: UNDO_MS });
+        return;
+      }
+
+      // Silmeyi geri al (sadece mesajın sahibi, 2 dakika içinde): mesaj ve alıntıları eski hâline döner.
+      case 'undelete': {
+        const target = typeof m.id === 'string' ? room.history.find((h) => h.type === 'chat' && h.id === m.id) : undefined;
+        const saved = target && room.trash.get(target.id);
+        if (!saved || !target.deleted || room.owners.get(target.id) !== ownerKey(ws)) return;
+        if (!allow(ws, 'undelete', 10, 10000)) return;
+        clearTimeout(saved.timer);
+        room.trash.delete(target.id);
+        target.text = saved.text;
+        if (saved.reply) target.reply = saved.reply;
+        delete target.deleted;
+        const snap = replySnapshot(target);
+        for (const h of room.history) if (h.reply && h.reply.id === target.id) h.reply = snap;
+        const out = { type: 'restored', id: target.id, text: target.text, by: profileOf(ws) };
+        if (target.reply) out.reply = target.reply;
+        broadcast(room, out);
+        return;
+      }
+
+      // Hangi sayfadayım (davet linkine tıklayan buraya gelir). Sadece http(s) adresleri.
+      case 'page': {
+        if (!allow(ws, 'page', 20, 10000)) return;
+        try {
+          const u = new URL(String(m.url || ''));
+          if (!/^https?:$/.test(u.protocol) || u.href.length > 2000) return;
+          ws.page = { url: u.href, title: cleanText(m.title, 120) };
+        } catch { /* geçersiz adres */ }
         return;
       }
 
@@ -378,6 +493,7 @@ wss.on('connection', (ws) => {
         if (LOGGED_ACTIONS.has(m.action) && !m.state) {
           const entry = { type: 'activity', from: profileOf(ws), action: m.action, time: m.time };
           if (m.action === 'seek' && Number.isFinite(m.prev) && m.prev >= 0) entry.prev = m.prev;
+          if ((m.action === 'wait' || m.action === 'resume') && m.reason === 'ad') entry.reason = 'ad'; // reklam yüzünden
           addLine(room, entry);
         }
         return;
