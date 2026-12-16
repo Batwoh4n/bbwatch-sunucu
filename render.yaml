@@ -1,0 +1,9 @@
+# Render (render.com) ücretsiz sunucu ayarı. GitHub deposunun köküne server.js, package.json ve package-lock.json ile birlikte yüklenir.
+services:
+  - type: web
+    name: bbwatch-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /

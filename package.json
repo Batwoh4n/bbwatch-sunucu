@@ -1,0 +1,16 @@
+{
+  "name": "bbwatch-server",
+  "version": "1.5.0",
+  "private": true,
+  "description": "BBwatch oda, senkron ve sohbet sunucusu",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
