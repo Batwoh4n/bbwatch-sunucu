@@ -19,7 +19,22 @@
 // Davet linki: /katil/ODA sayfası. Eklentisi kurulu biri tıklayınca odaya katılır ve odayı kuranın açık
 // olduğu video sayfasına gelir (her üye hangi sayfada olduğunu bildirir: "page").
 // Silinen mesaj 2 dakika içinde geri alınabilir (metni o süre boyunca sadece bellekte tutulur).
+//
+// Bölüm geçişi: biri başka bölüme geçince ("episode") aynı bölümü izleyenlere duyurulur; eklentileri aynı
+// sitede o bölüme geçer. Video komutları hangi bölümden geldiğini taşır (k).
+//
+// Herkese açık bir sunucuda kötüye kullanıma karşı: bozuk ya da çok büyük mesaj sunucuyu çökertmez (sadece o
+// bağlantı kapanır), web sitelerinden gelen bağlantılar reddedilir (sadece tarayıcı eklentileri bağlanır),
+// IP başına bağlantı, oda kurma, odaya katılma ve davet sayfası sınırları vardır.
+//
+// Oda sahibi (👑): odayı kuran. Ayrılırsa (ya da bağlantısı kopup geri gelmezse) odadaki en eski kişi sahip olur.
+// Oda şifresi: sahibi koyar/değiştirir/kaldırır. Şifre sunucuda düz metin olarak tutulmaz (tuzlu özet). Odaya bir
+// kez girmiş biri (bağlantısı kopup gelince) şifreyi yeniden sormadan döner. Yanlış şifre denemesi sınırlıdır.
+// Kumanda kilidi (🔒): açıkken sadece kumandası olan (önce sahibi; sahibi başkasına verebilir) oynatır, durdurur,
+// sarar. Diğerlerinin hareketi iletilmez; videoları kumandadakinin konumuna geri getirilir. "Herkesi bekle"
+// (birinin videosu takılınca) ve reklam beklemesi kilitliyken de çalışır.
 const http = require('http');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const VERSION = require('./package.json').version;
 
@@ -27,7 +42,23 @@ const PORT = process.env.PORT || 8080;
 const MAX_ROOM_SIZE = 20;
 const MAX_CALL_SIZE = 8;   // herkes herkese doğrudan bağlanır; daha kalabalıkta ev internetleri zorlanır
 const HISTORY_SIZE = 1000;
+const env = (k, d) => (Number(process.env[k]) > 0 ? Number(process.env[k]) : d);
+const MAX_ROOMS = env('BBWATCH_MAX_ROOMS', 2000);
+const MAX_CONNECTIONS = env('BBWATCH_MAX_CONNECTIONS', 5000);
+const MAX_PER_IP = env('BBWATCH_MAX_PER_IP', 30);
+const JOINS_PER_IP = env('BBWATCH_JOINS_PER_IP', 40); // dakikada
+const MAX_TIME = 7 * 24 * 3600;            // bir videonun saniyesi bundan büyük olamaz (7 gün)
+const ROOM_RE = /^[A-Z0-9]{3,12}$/;
+// Render gibi bir vekil sunucunun arkasındaysa gerçek IP X-Forwarded-For'dadır (başka yerde sahtelenebilir).
+const TRUST_PROXY = !!(process.env.RENDER || process.env.TRUST_PROXY === '1');
+// Sadece tarayıcı eklentileri bağlanabilir (web sayfaları bağlanıp odaları dolduramasın). Origin'i olmayan
+// istemciler (testler, komut satırı) kabul edilir; BBWATCH_ALLOW_WEB=1 ile web sayfalarına da izin verilir.
+const ALLOW_WEB = process.env.BBWATCH_ALLOW_WEB === '1';
+const EXT_ORIGIN = /^(chrome|moz|safari-web|ms-browser)-extension:\/\//i;
 const UNDO_MS = Number(process.env.BBWATCH_UNDO_MS) || 120000; // silinen mesaj bu süre içinde geri alınabilir
+// Sahibi ya da kumandası olan bağlantıdan düşerse bu süre içinde dönmezse yetki başkasına geçer.
+const GRACE_MS = Number(process.env.BBWATCH_GRACE_MS) || 45000;
+const USER_ACTIONS = new Set(['play', 'pause', 'seek', 'sync']); // kilitliyken sadece kumandadaki yapabilir
 
 // TURN (isteğe bağlı): TURN_URLS="turn:a.example.com:3478,turns:a.example.com:443"
 const ICE = (() => {
@@ -58,36 +89,52 @@ const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&':
 
 // Davet sayfası: eklentisi kurulu olanı odaya katar (eklenti sayfadaki bilgiyi okur), kurulu olmayana ne
 // yapacağını anlatır. Sayfada hiç betik yoktur.
-function invitePage(code) {
+// Davet sayfasının dili: tarayıcı Türkçe istiyorsa Türkçe, yoksa İngilizce.
+const INVITE_EN = {
+  'seni izlemeye çağırıyor': 'invites you to watch', 'BBwatch odasına davet': 'Invitation to a BBwatch room',
+  'Oda': 'Room', 'kişi': 'people', 'Odayı kuran şu an bir video sayfasında değil.': 'The host is not on a video page right now.',
+  'BBwatch eklentin kuruluysa birkaç saniye içinde odaya katılıyorsun…': 'If you have the BBwatch extension, you will join the room in a few seconds…',
+  'Eklenti kurulu değil mi?': "Don't have the extension?",
+  "Odayı kuran arkadaşından <b>BBwatch-eklenti.zip</b>'i iste ve kur (README'de adım adım).": 'Ask the host for <b>BBwatch-eklenti.zip</b> and install it (step by step in the README).',
+  'Bu linke tekrar tıkla.': 'Click this link again.', 'Videonun sayfasını aç': 'Open the video page',
+  'Bu oda şu an kapalı': 'This room is closed right now',
+  'Odada kimse kalmamış olabilir. Odayı kuran arkadaşından yeni bir davet linki iste.': 'Everyone may have left. Ask the host for a new invite link.',
+  'BBwatch daveti': 'BBwatch invite', '🔑 Bu oda şifreli. Şifre linkte yoksa odayı kurandan iste.': '🔑 This room has a password. If the link does not include it, ask the host.',
+};
+function invitePage(code, lang) {
+  const L = (t) => (lang === 'en' && INVITE_EN[t]) || t;
   const room = rooms.get(code);
-  const info = { v: 1, room: code, open: !!room, count: room ? room.clients.size : 0, url: '', title: '', host: null };
+  const info = { v: 1, room: code, open: !!room, count: room ? room.clients.size : 0, url: '', title: '', host: null, password: !!(room && room.pass) };
   if (room) {
     const clients = [...room.clients];
-    const owner = clients.find((c) => c.cid && c.cid === room.creatorCid) || clients[0];
+    const owner = findByKey(room, room.owner) || clients[0];
     const withPage = [owner, ...clients].find((c) => c && c.page);
     if (owner) info.host = { name: owner.name, avatar: owner.avatar, color: owner.color };
-    if (withPage) { info.url = withPage.page.url; info.title = withPage.page.title; }
+    // Şifreli odada hangi videonun izlendiği linki bilen herkese gösterilmez (eklenti katılınca öğrenir).
+    if (withPage && !room.pass) { info.url = withPage.page.url; info.title = withPage.page.title; }
   }
   let site = '';
   try { site = info.url ? new URL(info.url).hostname.replace(/^www\./, '') : ''; } catch (e) {}
   const json = JSON.stringify(info).replace(/</g, '\\u003c');
-  const who = info.host ? `<span class="av" style="background:${esc(info.host.color)}">${esc(info.host.avatar)}</span> <b>${esc(info.host.name)}</b> seni izlemeye çağırıyor` : 'BBwatch odasına davet';
+  const who = info.host ? `<span class="av" style="background:${esc(info.host.color)}">${esc(info.host.avatar)}</span> <b>${esc(info.host.name)}</b> ${L('seni izlemeye çağırıyor')}` : L('BBwatch odasına davet');
+  const film = info.password ? `<p class="film">${L('🔑 Bu oda şifreli. Şifre linkte yoksa odayı kurandan iste.')}</p>`
+    : info.url ? `<p class="film">🎬 ${esc(info.title || site)}<br><small>${esc(site)}</small></p>` : `<p class="film">${L('Odayı kuran şu an bir video sayfasında değil.')}</p>`;
   const body = info.open ? `
     <h1>${who}</h1>
-    <p class="room">Oda <b>${esc(code)}</b> · ${info.count} kişi</p>
-    ${info.url ? `<p class="film">🎬 ${esc(info.title || site)}<br><small>${esc(site)}</small></p>` : '<p class="film">Odayı kuran şu an bir video sayfasında değil.</p>'}
-    <p class="wait">BBwatch eklentin kuruluysa birkaç saniye içinde odaya katılıyorsun…</p>
+    <p class="room">${L('Oda')} <b>${esc(code)}</b> · ${info.count} ${L('kişi')}</p>
+    ${film}
+    <p class="wait">${L('BBwatch eklentin kuruluysa birkaç saniye içinde odaya katılıyorsun…')}</p>
     <div class="box">
-      <b>Eklenti kurulu değil mi?</b>
-      <ol><li>Odayı kuran arkadaşından <b>BBwatch-eklenti.zip</b>'i iste ve kur (README'de adım adım).</li>
-      <li>Bu linke tekrar tıkla.</li></ol>
-      ${info.url ? `<a class="btn" href="${esc(info.url)}" rel="noreferrer">Videonun sayfasını aç</a>` : ''}
+      <b>${L('Eklenti kurulu değil mi?')}</b>
+      <ol><li>${L("Odayı kuran arkadaşından <b>BBwatch-eklenti.zip</b>'i iste ve kur (README'de adım adım).")}</li>
+      <li>${L('Bu linke tekrar tıkla.')}</li></ol>
+      ${info.url ? `<a class="btn" href="${esc(info.url)}" rel="noreferrer">${L('Videonun sayfasını aç')}</a>` : ''}
     </div>` : `
-    <h1>Bu oda şu an kapalı</h1>
-    <p>Odada kimse kalmamış olabilir. Odayı kuran arkadaşından yeni bir davet linki iste.</p>`;
-  return `<!DOCTYPE html><html lang="tr" data-bbwatch="invite"><head><meta charset="utf-8">
+    <h1>${L('Bu oda şu an kapalı')}</h1>
+    <p>${L('Odada kimse kalmamış olabilir. Odayı kuran arkadaşından yeni bir davet linki iste.')}</p>`;
+  return `<!DOCTYPE html><html lang="${lang === 'en' ? 'en' : 'tr'}" data-bbwatch="invite"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
-<title>BBwatch daveti · ${esc(code)}</title>
+<title>${L('BBwatch daveti')} · ${esc(code)}</title>
 <style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#121218;color:#eee;font:16px system-ui,'Segoe UI',sans-serif}
 main{max-width:460px;padding:28px;text-align:center}.logo{font-weight:800;font-size:22px;margin-bottom:18px}.logo span{color:#ff4d6d}
 h1{font-size:21px;line-height:1.5}.av{display:inline-flex;width:38px;height:38px;border-radius:50%;align-items:center;justify-content:center;font-size:22px;vertical-align:middle}
@@ -102,36 +149,126 @@ const server = http.createServer((req, res) => {
   const path = (req.url || '/').split('?')[0];
   const m = /^\/(?:katil|j)\/([A-Za-z0-9]{3,12})\/?$/.exec(path);
   if (m && (req.method === 'GET' || req.method === 'HEAD')) {
+    // Oda kodları tek tek denenip açık odalar bulunamasın.
+    if (!ipAllow(clientIp(req), 'invite', 60, 60000)) {
+      res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '60' });
+      res.end('Cok fazla istek, biraz sonra tekrar dene.');
+      return;
+    }
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     });
-    res.end(req.method === 'HEAD' ? '' : invitePage(m[1].toUpperCase()));
+    const lang = /^\s*tr\b/i.test(String(req.headers['accept-language'] || '')) || !req.headers['accept-language'] ? 'tr' : 'en';
+    res.end(req.method === 'HEAD' ? '' : invitePage(m[1].toUpperCase(), lang));
     return;
   }
-  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
   res.end(`BBwatch sunucusu calisiyor · surum ${VERSION}`);
 });
+server.on('clientError', (err, socket) => { try { socket.destroy(); } catch {} });
 // Görüşme kurulurken giden bağlantı tarifleri (SDP) birkaç KB olabilir.
-const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
+const wss = new WebSocketServer({
+  server,
+  maxPayload: 64 * 1024,
+  // Bağlantı kurulmadan önce: eklenti mi, sunucu dolu mu, bu IP'den çok bağlantı var mı?
+  verifyClient: (info, done) => {
+    const origin = info.origin || info.req.headers.origin || '';
+    if (origin && !ALLOW_WEB && !EXT_ORIGIN.test(origin)) return done(false, 403, 'Sadece BBwatch eklentisi baglanabilir');
+    if (wss.clients.size >= MAX_CONNECTIONS) return done(false, 503, 'Sunucu dolu');
+    const ip = clientIp(info.req);
+    if ((ipConns.get(ip) || 0) >= MAX_PER_IP) return done(false, 429, 'Bu adresten cok fazla baglanti');
+    done(true);
+  },
+});
+wss.on('error', (e) => console.error('WebSocket sunucu hatası:', e.message));
 
 // ---------------------------------------------------------------- yardımcılar
+// Sayaçlar (BBWATCH_STATS=1 ile her 5 saniyede bir yazılır)
+const stats = { in: 0, out: 0 };
+let connSeq = 0;
+
+// Toplu gönderim: aynı turda bir kişiye giden mesajlar tek seferde yazılır.
+// (Sunucunun zamanının çoğu ağa yazma çağrılarıyla geçiyordu; kalabalıkta bunlar 3-10 kat azalır.
+//  Mesajlar bekletilmez: tur biter bitmez, aynı milisaniye içinde gider.)
+const corked = new Set();
+function flushCorked() {
+  for (const s of corked) s.uncork();
+  corked.clear();
+}
+function deliver(ws, data) {
+  const s = ws._socket;
+  if (s && !corked.has(s)) {
+    s.cork();
+    corked.add(s);
+    if (corked.size === 1) setImmediate(flushCorked);
+  }
+  ws.send(data);
+  stats.out++;
+}
+
 function send(ws, msg) {
-  if (ws.readyState === 1) ws.send(JSON.stringify(msg));
+  if (ws.readyState === 1) deliver(ws, JSON.stringify(msg));
 }
 
 function broadcast(room, msg, except) {
   const data = JSON.stringify(msg);
-  for (const c of room.clients) if (c !== except && c.readyState === 1) c.send(data);
+  for (const c of room.clients) if (c !== except && c.readyState === 1) deliver(c, data);
 }
 
 function profileOf(ws) {
   return { id: ws.id, name: ws.name, avatar: ws.avatar, color: ws.color };
 }
 
+// Kalıcı kimliğiyle (sayfa yenilense de aynı kalır) odadaki bağlantıyı bul.
+function findByKey(room, key) {
+  if (!key) return null;
+  for (const c of room.clients) if (ownerKey(c) === key) return c;
+  return null;
+}
+
+// Oda sahibi, kumanda kilidi ve şifre var mı (şifrenin kendisi asla gönderilmez).
+function roomInfo(room) {
+  const owner = findByKey(room, room.owner);
+  const ctrl = room.locked ? findByKey(room, room.controller) : null;
+  return { owner: owner ? owner.id : null, locked: !!room.locked, controller: ctrl ? ctrl.id : null, password: !!room.pass };
+}
+
 function sendMembers(room) {
-  broadcast(room, { type: 'members', members: [...room.clients].map(profileOf), leader: room.leader });
+  broadcast(room, { type: 'members', members: [...room.clients].map(profileOf), leader: room.leader, ...roomInfo(room) });
+}
+
+// ---- oda şifresi (tuzlu SHA-256; düz metin tutulmaz) ----
+function makePass(pw) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return { salt, hash: crypto.createHash('sha256').update(salt + '\u0000' + pw).digest() };
+}
+function checkPass(pass, pw) {
+  if (!pass) return true;
+  const h = crypto.createHash('sha256').update(pass.salt + '\u0000' + String(pw || '')).digest();
+  return crypto.timingSafeEqual(h, pass.hash);
+}
+const cleanPass = (v) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64) : '');
+
+// Sahibi odada değilse (ayrıldı / bağlantısı kopup dönmedi) en eski üye sahip olur; kumanda da sahibine döner.
+function ensureOwner(room) {
+  if (!room.clients.size) return;
+  let changed = false;
+  if (!findByKey(room, room.owner)) {
+    const next = room.clients.values().next().value;
+    room.owner = ownerKey(next);
+    systemLine(room, profileOf(next), 'artık odanın sahibi 👑', { key: 'owner' });
+    changed = true;
+  }
+  if (room.locked && !findByKey(room, room.controller)) {
+    room.controller = room.owner;
+    const o = findByKey(room, room.owner);
+    room.leader = o.id;
+    systemLine(room, profileOf(o), 'kumandayı geri aldı 🎮', { key: 'control-back' });
+    changed = true;
+  }
+  if (changed) sendMembers(room);
 }
 
 // Görüşmedekiler: [{ id, muted, cam }]
@@ -157,7 +294,7 @@ function addLine(room, entry, owner) {
     // Sahibine "mine" işaretiyle gider (panel "🗑 Sil" düğmesini sadece kendi mesajlarında gösterir).
     const data = JSON.stringify(line);
     const mineData = JSON.stringify({ ...line, mine: true });
-    for (const c of room.clients) if (c.readyState === 1) c.send(ownerKey(c) === owner ? mineData : data);
+    for (const c of room.clients) if (c.readyState === 1) deliver(c, ownerKey(c) === owner ? mineData : data);
   }
   return line;
 }
@@ -176,12 +313,16 @@ function replySnapshot(target) {
   return { id: target.id, from: target.from, text: target.text.length > 120 ? target.text.slice(0, 120) + '…' : target.text };
 }
 
-function systemLine(room, from, text) {
-  return addLine(room, { type: 'system', from, text });
+// extra: { key, args } (eklenti satırı kendi dilinde yazabilsin diye; text Türkçe hâlidir)
+function systemLine(room, from, text, extra) {
+  return addLine(room, { type: 'system', from, text, ...(extra || {}) });
 }
 
+// İstemciden gelen değer: sadece yazı ya da sayı kabul edilir. (Nesneyi yazıya çevirmek, toString'i bozuk
+// bir nesneyle hata verdirebiliyordu; sunucu düşmüyordu ama mesaj işlenmiyordu.)
+const str = (v) => (typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
 function cleanText(v, max) {
-  return String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
+  return str(v).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
 }
 
 function cleanAvatar(v) {
@@ -191,7 +332,7 @@ function cleanAvatar(v) {
 }
 
 function cleanColor(v) {
-  return /^#[0-9a-f]{6}$/i.test(String(v)) ? String(v).toLowerCase() : DEFAULT_COLOR;
+  return /^#[0-9a-f]{6}$/i.test(str(v)) ? str(v).toLowerCase() : DEFAULT_COLOR;
 }
 
 function uniqueName(room, wanted, self) {
@@ -208,13 +349,61 @@ function joinTr(parts) {
 }
 
 // Basit hız sınırı: her türde belirli sürede en fazla N mesaj.
+// Kayan pencere: zamanlar sıralı olduğu için eskiler baştan atılır (her mesajda yeni dizi kurulmaz).
+function slide(list, now, perMs) {
+  let i = 0;
+  while (i < list.length && now - list[i] >= perMs) i++;
+  if (i) list.splice(0, i);
+  return list;
+}
 function allow(ws, kind, max, perMs) {
   const now = Date.now();
-  const list = (ws.rate[kind] = (ws.rate[kind] || []).filter((t) => now - t < perMs));
+  const list = slide(ws.rate[kind] || (ws.rate[kind] = []), now, perMs);
   if (list.length >= max) return false;
   list.push(now);
   return true;
 }
+
+// IP başına sınırlar (bir kişi çok sayıda bağlantı açarak sınırları aşamasın).
+const ipConns = new Map(); // ip -> açık bağlantı sayısı
+const ipRates = new Map(); // ip -> { tür: [zamanlar] }
+function ipAllow(ip, kind, max, perMs) {
+  const now = Date.now();
+  let r = ipRates.get(ip);
+  if (!r) ipRates.set(ip, (r = {}));
+  const list = slide(r[kind] || (r[kind] = []), now, perMs);
+  if (list.length >= max) return false;
+  list.push(now);
+  return true;
+}
+function ipCount(ip, kind, perMs) {
+  const r = ipRates.get(ip);
+  return r && r[kind] ? slide(r[kind], Date.now(), perMs).length : 0;
+}
+function clientIp(req) {
+  const remote = (req.socket && req.socket.remoteAddress) || '?';
+  // Render ve cloudflared tüneli arkasında gerçek adres başlıklarda gelir.
+  const local = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (TRUST_PROXY || local) {
+    // Cloudflare (Render'ın ve cloudflared tünelinin önünde) gerçek adresi bu başlıkla verir; istemcinin
+    // kendi yazdığını siler, yani uydurulamaz.
+    const cf = String(req.headers['cf-connecting-ip'] || '').trim();
+    if (cf) return cf.slice(0, 64);
+    // Yoksa X-Forwarded-For'un EN SAĞINDAKİ adres: bize en yakın vekilin gördüğü. Soldakileri istemci uydurabilir
+    // (1.8'e kadar en soldaki alınıyordu: sahte başlıkla IP sınırları ve yanlış şifre sınırı aşılabiliyordu).
+    const parts = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1].slice(0, 64);
+  }
+  return remote;
+}
+// Eskiyen hız kayıtlarını temizle (bellek büyümesin).
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, r] of ipRates) {
+    for (const k of Object.keys(r)) { r[k] = r[k].filter((t) => now - t < 120000); if (!r[k].length) delete r[k]; }
+    if (!Object.keys(r).length) ipRates.delete(ip);
+  }
+}, 60000).unref();
 
 // how: 'left' (kendisi ayrıldı) | 'dropped' (bağlantısı koptu)
 function leave(ws, how) {
@@ -226,33 +415,120 @@ function leave(ws, how) {
     rooms.delete(ws.roomCode);
     return;
   }
-  if (room.leader === ws.id) room.leader = [...room.clients][0].id;
+  const key = ownerKey(ws);
+  const hadPower = key === room.owner || (room.locked && key === room.controller);
+  if (room.leader === ws.id) {
+    const ctrl = room.locked ? findByKey(room, room.controller) : null;
+    room.leader = ctrl ? ctrl.id : [...room.clients][0].id;
+  }
   leaveCall(room, ws, true);
   systemLine(room, profileOf(ws), how === 'left' ? 'odadan ayrıldı' : 'bağlantıdan düştü');
   sendMembers(room);
+  if (!hadPower) return;
+  // Sahibi / kumandası olan: kendisi ayrıldıysa yetki hemen geçer; bağlantısı koptuysa dönmesi beklenir.
+  if (how === 'left') { ensureOwner(room); return; }
+  const code = ws.roomCode;
+  const t = setTimeout(() => { if (rooms.get(code) === room) ensureOwner(room); }, GRACE_MS);
+  if (t.unref) t.unref();
 }
 
 // ---------------------------------------------------------------- bağlantılar
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
   ws.id = nextId++;
   ws.isAlive = true;
+  ws.pingSlot = connSeq++ % 30; // hangi saniyede yoklanacağı (aşağıda PING_SLOTS)
   ws.rate = {};
   ws.typing = false;
   ws.typingAt = 0;
+  ws.ip = clientIp(req);
+  ipConns.set(ws.ip, (ipConns.get(ws.ip) || 0) + 1);
   ws.on('pong', () => { ws.isAlive = true; });
+  // Bozuk ya da çok büyük mesaj: sadece bu bağlantı kapanır (dinleyici olmasa bütün sunucu çökerdi).
+  ws.on('error', () => {});
 
   ws.on('message', (raw) => {
+    try {
+      onMessage(ws, raw);
+    } catch (e) {
+      console.error('Mesaj işlenirken hata:', e && e.message); // tek bir mesaj sunucuyu düşürmesin
+    }
+  });
+
+  ws.on('close', () => {
+    const n = (ipConns.get(ws.ip) || 1) - 1;
+    if (n > 0) ipConns.set(ws.ip, n); else ipConns.delete(ws.ip);
+    leave(ws, 'dropped');
+  });
+});
+
+function onMessage(ws, raw) {
+    stats.in++;
     let m;
     try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m !== 'object') return;
-    if (m.type === 'ping') return;
+    // Eklentinin yoklaması: cevap verilir ki internet sessizce kesildiğinde (uyku, Wi-Fi gitti) eklenti anlasın.
+    // Cevapta sunucunun saati de var: eklenti saat farkını ölçer, komutların yolda geçen süresini hesaba katar.
+    if (m.type === 'ping') {
+      if (allow(ws, 'ping', 8, 10000)) send(ws, { type: 'pong', t: Date.now(), c: Number.isFinite(m.c) ? m.c : undefined });
+      return;
+    }
+
+    // Davet linkiyle şifreli odaya gelen: katılmadan önce şifre doğru mu ve odayı kuran hangi videoda?
+    if (m.type === 'peek') {
+      const code = cleanText(m.room, 32).toUpperCase();
+      if (!ROOM_RE.test(code) || !allow(ws, 'join', 8, 30000) || !ipAllow(ws.ip, 'join', JOINS_PER_IP, 60000)) return;
+      const room = rooms.get(code);
+      if (!room) { send(ws, { type: 'peek-result', open: false }); return; }
+      if (room.pass) {
+        if (ipCount(ws.ip, 'badpass', 600000) >= 10) { send(ws, { type: 'join-error', reason: 'rate', room: code }); return; }
+        const pw = cleanPass(m.password);
+        if (!checkPass(room.pass, pw)) {
+          ipAllow(ws.ip, 'badpass', 1000, 600000);
+          send(ws, { type: 'join-error', reason: pw ? 'password' : 'password-needed', room: code });
+          return;
+        }
+      }
+      const clients = [...room.clients];
+      const owner = findByKey(room, room.owner);
+      const withPage = [owner, ...clients].find((c) => c && c.page);
+      send(ws, { type: 'peek-result', open: true, url: withPage ? withPage.page.url : '', title: withPage ? withPage.page.title : '' });
+      return;
+    }
 
     if (m.type === 'join') {
       const code = cleanText(m.room, 32).toUpperCase();
-      if (!code) return;
-      leave(ws, 'left');
+      if (!ROOM_RE.test(code)) {
+        send(ws, { type: 'system', text: 'Oda kodu geçersiz (3-12 harf ya da rakam).' });
+        return;
+      }
+      // Oda kodu tahmin edilmeye çalışılmasın, odalar katıl-çık ile doldurulmasın.
+      if (!allow(ws, 'join', 8, 30000) || !ipAllow(ws.ip, 'join', JOINS_PER_IP, 60000)) {
+        // Eklenti bunu görünce: kendiliğinden yeniden bağlanıyorsa biraz sonra yine dener, yeni katılıyorsa sebebi gösterir.
+        send(ws, { type: 'join-error', reason: 'busy', room: code });
+        return;
+      }
+      if (!rooms.has(code) && rooms.size >= MAX_ROOMS) {
+        send(ws, { type: 'join-error', reason: 'server-full', room: code });
+        return;
+      }
       const cid = cleanText(m.cid, 40);
+      const key = cid ? `c:${cid}` : `w:${ws.id}`;
+      const pw = cleanPass(m.password);
       let room = rooms.get(code);
+      // Şifreli oda: bu odaya daha önce girmiş biri (bağlantısı kopup dönen) şifresiz döner.
+      if (room && room.pass && !room.allowed.has(key)) {
+        if (ipCount(ws.ip, 'badpass', 600000) >= 10) {
+          send(ws, { type: 'join-error', reason: 'rate', room: code });
+          return;
+        }
+        if (!checkPass(room.pass, pw)) {
+          ipAllow(ws.ip, 'badpass', 1000, 600000); // yanlış denemeyi say (10 dakikada 10 yanlış hakkı)
+          send(ws, { type: 'join-error', reason: pw ? 'password' : 'password-needed', room: code });
+          return;
+        }
+      }
+      leave(ws, 'left');
+      room = rooms.get(code);
 
       // İnternet kısa süre kesilip geri gelince aynı kişinin eski bağlantısı odada kalmış olabilir:
       // sessizce onun yerine geç (yoksa "Ali 2" olurdu ve "ayrıldı" yazardı).
@@ -266,13 +542,17 @@ wss.on('connection', (ws) => {
       }
 
       if (room && room.clients.size >= MAX_ROOM_SIZE) {
-        send(ws, { type: 'system', text: 'Oda dolu.' });
+        send(ws, { type: 'join-error', reason: 'full', room: code, max: MAX_ROOM_SIZE });
         return;
       }
       if (!room) {
-        room = { clients: new Set(), leader: null, history: [], owners: new Map(), call: new Map(), trash: new Map(), creatorCid: cid };
+        room = {
+          clients: new Set(), leader: null, history: [], owners: new Map(), call: new Map(), trash: new Map(),
+          owner: key, locked: false, controller: null, pass: pw ? makePass(pw) : null, allowed: new Set(),
+        };
         rooms.set(code, room);
       }
+      room.allowed.add(key);
       ws.cid = cid;
       ws.avatar = cleanAvatar(m.avatar);
       ws.color = cleanColor(m.color);
@@ -282,7 +562,7 @@ wss.on('connection', (ws) => {
       room.clients.add(ws);
       if (room.leader == null || (old && room.leader === old.id)) room.leader = ws.id;
 
-      send(ws, { type: 'welcome', me: profileOf(ws), room: code, version: VERSION, ice: ICE });
+      send(ws, { type: 'welcome', me: profileOf(ws), room: code, version: VERSION, ice: ICE, vseq: room.vseq || 0, features: ['seq'] });
       if (room.history.length) {
         const mine = ownerKey(ws);
         const now = Date.now();
@@ -295,7 +575,9 @@ wss.on('connection', (ws) => {
           }),
         });
       }
+      ws.joinedAt = Date.now();
       systemLine(room, profileOf(ws), old || m.rejoin ? 'yeniden bağlandı' : 'odaya katıldı');
+      if (room.locked && key === room.controller) room.leader = ws.id; // kumanda onda: konum onun videosundan
       sendMembers(room);
       if (room.call.size) send(ws, callState(room));
       // Odadakilerden o anki video konumunu iste; cevap sadece yeni gelene gider.
@@ -312,6 +594,7 @@ wss.on('connection', (ws) => {
         return;
 
       case 'profile': {
+        if (!allow(ws, 'profile', 6, 30000)) return; // sohbet "ismini değiştirdi" ile dolmasın
         const before = profileOf(ws);
         const avatar = cleanAvatar(m.avatar);
         const color = cleanColor(m.color);
@@ -324,7 +607,11 @@ wss.on('connection', (ws) => {
         if (name !== before.name) parts.push(`ismini "${name}" olarak`);
         if (avatar !== before.avatar) parts.push(`emojisini ${avatar} olarak`);
         if (color !== before.color) parts.push('rengini');
-        if (parts.length) systemLine(room, before, joinTr(parts) + ' değiştirdi');
+        if (parts.length) {
+          systemLine(room, before, joinTr(parts) + ' değiştirdi', {
+            key: 'profile', args: { name: name !== before.name ? name : undefined, avatar: avatar !== before.avatar ? avatar : undefined, color: color !== before.color },
+          });
+        }
         sendMembers(room);
         return;
       }
@@ -332,7 +619,8 @@ wss.on('connection', (ws) => {
       case 'chat': {
         const text = cleanText(m.text, 500);
         if (!text) return;
-        if (!allow(ws, 'chat', 6, 4000)) {
+        // Kötü internette mesajlar sunucuya toplu varabilir: kısa süreli yığılmaya izin ver, uzun süreli seli durdur.
+        if (!allow(ws, 'chat', 10, 6000)) {
           send(ws, { type: 'system', text: 'Çok hızlı yazıyorsun, biraz yavaşla 🙂' });
           return;
         }
@@ -384,11 +672,16 @@ wss.on('connection', (ws) => {
         return;
       }
 
+      // Uykudan uyandım / sekmem dondurulmuştu: odadakilerden o anki konumu iste (cevap sadece bana gelir).
+      case 'want-state':
+        if (allow(ws, 'wantState', 3, 10000)) broadcast(room, { type: 'request-state', to: ws.id }, ws);
+        return;
+
       // Hangi sayfadayım (davet linkine tıklayan buraya gelir). Sadece http(s) adresleri.
       case 'page': {
         if (!allow(ws, 'page', 20, 10000)) return;
         try {
-          const u = new URL(String(m.url || ''));
+          const u = new URL(str(m.url));
           if (!/^https?:$/.test(u.protocol) || u.href.length > 2000) return;
           ws.page = { url: u.href, title: cleanText(m.title, 120) };
         } catch { /* geçersiz adres */ }
@@ -436,7 +729,7 @@ wss.on('connection', (ws) => {
           send(ws, { type: 'call-full', max: MAX_CALL_SIZE });
           return;
         }
-        if (!allow(ws, 'call', 20, 10000)) return;
+        if (!allow(ws, 'call', 8, 10000)) return;
         const st = { muted: !!m.muted, cam: !!m.cam };
         room.call.set(ws.id, st);
         if (!was) {
@@ -459,8 +752,69 @@ wss.on('connection', (ws) => {
       }
 
       case 'call-leave':
+        if (!allow(ws, 'callLeave', 8, 10000)) return;
         leaveCall(room, ws, true);
         return;
+
+      // ---- oda sahibinin ayarları ----
+      case 'set-lock': {
+        if (ownerKey(ws) !== room.owner) { send(ws, { type: 'denied', reason: 'owner' }); return; }
+        if (!allow(ws, 'admin', 20, 10000)) return;
+        const on = !!m.on;
+        if (on === !!room.locked) return;
+        room.locked = on;
+        room.controller = on ? room.owner : null;
+        if (on) room.leader = ws.id;
+        systemLine(room, profileOf(ws), on ? 'kumanda kilidini açtı 🔒 Sadece kumandası olan oynatıp durdurabilir.'
+          : 'kumanda kilidini kapattı 🔓 Herkes oynatıp durdurabilir.', { key: on ? 'lock-on' : 'lock-off' });
+        sendMembers(room);
+        return;
+      }
+
+      case 'give-control': {
+        if (ownerKey(ws) !== room.owner) { send(ws, { type: 'denied', reason: 'owner' }); return; }
+        if (!room.locked || !allow(ws, 'admin', 20, 10000)) return;
+        const target = [...room.clients].find((c) => c.id === m.to);
+        if (!target || ownerKey(target) === room.controller) return;
+        room.controller = ownerKey(target);
+        room.leader = target.id;
+        systemLine(room, profileOf(ws), `kumandayı ${target.avatar} ${target.name} kişisine verdi 🎮`, { key: 'give', args: { to: profileOf(target) } });
+        sendMembers(room);
+        return;
+      }
+
+      case 'set-password': {
+        if (ownerKey(ws) !== room.owner) { send(ws, { type: 'denied', reason: 'owner' }); return; }
+        if (!allow(ws, 'admin', 20, 10000)) return;
+        const pw = cleanPass(m.password);
+        const had = !!room.pass;
+        if (!pw && !had) return;
+        room.pass = pw ? makePass(pw) : null;
+        for (const c of room.clients) room.allowed.add(ownerKey(c)); // odadakiler şifre sorulmadan kalır
+        systemLine(room, profileOf(ws), !pw ? 'oda şifresini kaldırdı 🔓' : had ? 'oda şifresini değiştirdi 🔑' : 'odaya şifre koydu 🔑',
+          { key: !pw ? 'pass-off' : had ? 'pass-change' : 'pass-on' });
+        send(ws, { type: 'password-set', on: !!pw });
+        sendMembers(room);
+        return;
+      }
+
+      // Başka bölüme geçti: aynı bölümü izleyenlerin eklentisi de (aynı sitede) o bölüme geçer.
+      case 'episode': {
+        if (!allow(ws, 'episode', 6, 30000)) return;
+        if (room.locked && ownerKey(ws) !== room.controller) { // kilitliyken bölümü sadece kumandadaki değiştirir
+          try { const u = new URL(str(m.url)); if (/^https?:$/.test(u.protocol)) ws.page = { url: u.href.slice(0, 2000), title: cleanText(m.title, 120) }; } catch {}
+          return;
+        }
+        let u;
+        try { u = new URL(str(m.url)); } catch { return; }
+        if (!/^https?:$/.test(u.protocol) || u.href.length > 2000) return;
+        const title = cleanText(m.title, 120);
+        ws.page = { url: u.href, title };
+        ws.episodeAt = Date.now();
+        broadcast(room, { type: 'episode', from: profileOf(ws), url: u.href, title, prev: cleanText(m.prev, 300) }, ws);
+        addLine(room, { type: 'activity', from: profileOf(ws), action: 'episode', title });
+        return;
+      }
 
       // Bağlantı kurma mesajı (offer / answer / ICE adayı): sadece görüşmedeki iki kişi arasında iletilir.
       case 'signal': {
@@ -472,45 +826,102 @@ wss.on('connection', (ws) => {
       }
 
       case 'video': {
-        if (!ACTIONS.has(m.action) || !Number.isFinite(m.time) || m.time < 0) return;
-        if (!allow(ws, 'video', 30, 5000)) return;
+        // Kişinin kendi hareketi (konum bildirimi ya da "konumum şu" cevabı değil) sırasının işlendiğini öğrenir:
+        // ondan önce yola çıkmış eski komutlar onun hareketini geri almasın (kötü internette geç gelebilirler).
+        const own = m.action !== 'tick' && !m.state;
+        const ack = () => { if (own) send(ws, { type: 'vack', seq: room.vseq || 0 }); };
+        if (!ACTIONS.has(m.action) || !Number.isFinite(m.time) || m.time < 0 || m.time > MAX_TIME) { ack(); return; }
+        if (!allow(ws, 'video', 30, 5000)) { ack(); return; }
         const out = { type: 'video', action: m.action, paused: !!m.paused, time: m.time, from: profileOf(ws), state: !!m.state };
+        if (typeof m.k === 'string' && m.k && m.k.length <= 300) out.k = m.k; // hangi bölümden
+        // Gönderenin (sunucu saatine çevrilmiş) saati: alan, komutun yolda ne kadar kaldığını hesaplar.
+        if (Number.isFinite(m.sat) && Math.abs(m.sat - Date.now()) < 60000) out.sat = m.sat;
+        const blocked = room.locked && ownerKey(ws) !== room.controller;
+        if (blocked && USER_ACTIONS.has(m.action) && !m.to) {
+          ack();
+          // Kumanda kilitli: iletilmez. Kumandadakinden bu kişiye o anki konum istenir (videosu geri gelir).
+          const ctrl = findByKey(room, room.controller);
+          if (allow(ws, 'deniedNote', 2, 4000)) send(ws, { type: 'denied', reason: 'lock', controller: ctrl ? profileOf(ctrl) : null });
+          if (ctrl && allow(ws, 'deniedState', 6, 5000)) send(ctrl, { type: 'request-state', to: ws.id });
+          return;
+        }
         if (m.action === 'tick') {
           // Sadece liderin konum bildirimi diğerlerine gider.
+          out.seq = room.vseq || 0;
           if (room.leader === ws.id) broadcast(room, out, ws);
           return;
         }
         if (m.to) {
+          out.seq = room.vseq || 0;
+          // Tek kişiye giden mesaj sadece "konumum şu" cevabı olabilir (yeni gelene ya da kumandadan geri getirilene).
+          // Yoksa kilitliyken bile biri, tek tek kişilerin videosunu durdurup sarabilirdi.
+          if (!m.state) return;
           const target = [...room.clients].find((c) => c.id === m.to);
-          if (target) send(target, out);
+          if (!target) return;
+          if (blocked) {
+            // Kumandası olmayan sadece az önce gelene cevap verebilir, o da kumandadaki odada değilse.
+            const fresh = Date.now() - (target.joinedAt || 0) < 15000;
+            if (!fresh || findByKey(room, room.controller)) return;
+          }
+          send(target, out);
           return;
         }
-        if (room.leader !== ws.id) {
+        if (room.leader !== ws.id && !blocked) {
           room.leader = ws.id;
           sendMembers(room);
         }
+        room.vseq = (room.vseq || 0) + 1;
+        out.seq = room.vseq;
+        ack();
         broadcast(room, out, ws);
-        if (LOGGED_ACTIONS.has(m.action) && !m.state) {
+        // Bölüm değiştirince yeni bölümün başlaması ("0:00'a sardı") ayrıca yazılmaz.
+        if (LOGGED_ACTIONS.has(m.action) && !m.state && !(ws.episodeAt && Date.now() - ws.episodeAt < 5000)) {
           const entry = { type: 'activity', from: profileOf(ws), action: m.action, time: m.time };
-          if (m.action === 'seek' && Number.isFinite(m.prev) && m.prev >= 0) entry.prev = m.prev;
+          if (m.action === 'seek' && Number.isFinite(m.prev) && m.prev >= 0 && m.prev <= MAX_TIME) entry.prev = m.prev;
           if ((m.action === 'wait' || m.action === 'resume') && m.reason === 'ad') entry.reason = 'ad'; // reklam yüzünden
+          if (m.action === 'resume' && m.reason === 'giveup') entry.reason = 'giveup'; // videosu yüklenemedi, onsuz devam
           addLine(room, entry);
         }
         return;
       }
     }
-  });
+}
 
-  ws.on('close', () => leave(ws, 'dropped'));
-});
-
-// Kopan bağlantıları temizle.
+// Kopan bağlantıları temizle. Herkese aynı anda değil, her saniye 1/30'una sorulur
+// (binlerce kişide sunucu bir anda takılmasın); yine her bağlantı 30 saniyede bir yoklanır.
+const PING_SLOTS = 30;
+let pingSlot = 0;
 setInterval(() => {
+  const slot = pingSlot++ % PING_SLOTS;
   for (const ws of wss.clients) {
+    if (ws.pingSlot !== slot) continue;
     if (!ws.isAlive) { ws.terminate(); continue; }
     ws.isAlive = false;
     ws.ping();
   }
-}, 30000);
+}, 30000 / PING_SLOTS);
 
 server.listen(PORT, () => console.log(`BBwatch sunucusu ${PORT} portunda çalışıyor`));
+
+// İsteğe bağlı ölçüm kaydı (yük testleri ve Render günlükleri için): BBWATCH_STATS=1
+if (process.env.BBWATCH_STATS === '1') {
+  const { monitorEventLoopDelay } = require('perf_hooks');
+  const loop = monitorEventLoopDelay({ resolution: 10 });
+  loop.enable();
+  let lastCpu = process.cpuUsage();
+  let lastAt = Date.now();
+  setInterval(() => {
+    const now = Date.now();
+    const cpu = process.cpuUsage(lastCpu);
+    const sec = (now - lastAt) / 1000;
+    const mem = process.memoryUsage();
+    console.log('STATS ' + JSON.stringify({
+      conns: wss.clients.size, rooms: rooms.size,
+      inPerSec: Math.round(stats.in / sec), outPerSec: Math.round(stats.out / sec),
+      cpu: Math.round((cpu.user + cpu.system) / 10000 / sec), // %, tek çekirdeğe göre
+      rssMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576),
+      loopP50: Math.round(loop.percentile(50) / 1e6), loopP99: Math.round(loop.percentile(99) / 1e6), loopMax: Math.round(loop.max / 1e6),
+    }));
+    stats.in = 0; stats.out = 0; lastCpu = process.cpuUsage(); lastAt = now; loop.reset();
+  }, 5000).unref();
+}

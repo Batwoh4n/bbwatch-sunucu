@@ -1,6 +1,6 @@
 {
   "name": "bbwatch-server",
-  "version": "1.7.0",
+  "version": "1.9.1",
   "private": true,
   "description": "BBwatch oda, senkron ve sohbet sunucusu",
   "main": "server.js",
