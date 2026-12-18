@@ -13,8 +13,11 @@
 //
 // Sesli / görüntülü görüşme: ses ve görüntü kişiler arasında doğrudan (WebRTC, eşler arası) gider; sunucu
 // sadece kimin görüşmede olduğunu tutar ve bağlantı kurmak için gereken kısa mesajları ("signal") iletir.
-// Doğrudan bağlantıya izin vermeyen ağlar için bir TURN sunucusu ayarlanabilir (TURN_URLS, TURN_USERNAME,
-// TURN_CREDENTIAL ortam değişkenleri); sunucu bunu odadaki herkese verir.
+// Doğrudan bağlantıya izin vermeyen ağlar (çoğu ev interneti, mobil hat, aynı modemin arkasındaki iki bilgisayar)
+// için aracı sunucu (TURN) gerekir. Önerilen: Cloudflare TURN (ayda 1.000 GB ücretsiz) → CLOUDFLARE_TURN_KEY_ID ve
+// CLOUDFLARE_TURN_KEY_TOKEN; sunucu 24 saatlik geçici şifre alır ve odadakilere verir. Ya da iceServers listesi
+// döndüren bir adres (Metered / Open Relay): TURN_CREDENTIALS_URL. Ya da sabit bilgiler: TURN_URLS, TURN_USERNAME,
+// TURN_CREDENTIAL.
 //
 // Davet linki: /katil/ODA sayfası. Eklentisi kurulu biri tıklayınca odaya katılır ve odayı kuranın açık
 // olduğu video sayfasına gelir (her üye hangi sayfada olduğunu bildirir: "page").
@@ -69,6 +72,83 @@ const ICE = (() => {
   if (process.env.TURN_CREDENTIAL) out.credential = process.env.TURN_CREDENTIAL;
   return [out];
 })();
+
+// Aracı sunucu için geçici şifre (Cloudflare TURN ya da iceServers döndüren bir adres). Anahtar sunucuda kalır;
+// eklentilere sadece 24 saatlik şifre gider.
+const CF_TURN_ID = String(process.env.CLOUDFLARE_TURN_KEY_ID || '').trim();
+const CF_TURN_TOKEN = String(process.env.CLOUDFLARE_TURN_KEY_TOKEN || process.env.CLOUDFLARE_TURN_KEY_API_TOKEN || '').trim();
+const CF_API = String(process.env.BBWATCH_CF_API || 'https://rtc.live.cloudflare.com').replace(/\/+$/, ''); // testler sahte API verir
+const TURN_URL = String(process.env.TURN_CREDENTIALS_URL || '').trim();
+const TURN_TTL = Number(process.env.BBWATCH_TURN_TTL) || 86400; // sn
+const turn = { list: [], at: 0, busy: null, error: '', failAt: 0, okCount: 0 };
+const turnEnabled = () => !!((CF_TURN_ID && CF_TURN_TOKEN) || TURN_URL);
+const turnFresh = () => turn.list.length > 0 && Date.now() - turn.at < (TURN_TTL - Math.min(3600, TURN_TTL / 4)) * 1000;
+
+function cleanIce(list) {
+  const arr = Array.isArray(list) ? list : list && typeof list === 'object' ? [list] : [];
+  const out = [];
+  for (const srv of arr.slice(0, 6)) {
+    if (!srv || typeof srv !== 'object') continue;
+    // 53 numaralı kapı tarayıcılarda engelli: o adresi denemek sadece zaman kaybettirir.
+    const urls = (Array.isArray(srv.urls) ? srv.urls : [srv.urls])
+      .filter((u) => typeof u === 'string' && u.length < 200 && /^(stun|turns?):/i.test(u) && !/:53(\?|$)/.test(u)).slice(0, 8);
+    if (!urls.length) continue;
+    const e = { urls };
+    if (typeof srv.username === 'string') e.username = srv.username.slice(0, 400);
+    if (typeof srv.credential === 'string') e.credential = srv.credential.slice(0, 400);
+    out.push(e);
+  }
+  return out;
+}
+
+function refreshTurn() {
+  if (!turnEnabled()) return Promise.resolve();
+  if (turn.busy) return turn.busy;
+  if (turn.failAt && Date.now() - turn.failAt < 60000) return Promise.resolve(); // hata verdi: dakikada bir dene
+  turn.busy = (async () => {
+    try {
+      const signal = AbortSignal.timeout(8000);
+      const r = CF_TURN_ID && CF_TURN_TOKEN
+        ? await fetch(`${CF_API}/v1/turn/keys/${encodeURIComponent(CF_TURN_ID)}/credentials/generate-ice-servers`, {
+          method: 'POST', signal,
+          headers: { Authorization: `Bearer ${CF_TURN_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ttl: TURN_TTL, customIdentifier: 'bbwatch' }),
+        })
+        : await fetch(TURN_URL, { signal });
+      if (!r.ok) throw new Error(`HTTP ${r.status}${r.status === 401 || r.status === 403 ? ' (anahtar ya da sifre yanlis)' : ''}`);
+      const j = await r.json();
+      const list = cleanIce(Array.isArray(j) ? j : j && j.iceServers);
+      if (!list.some((x) => x.urls.some((u) => /^turns?:/i.test(u)))) throw new Error('cevapta TURN adresi yok');
+      turn.list = list;
+      turn.at = Date.now();
+      turn.error = '';
+      turn.failAt = 0;
+      if (turn.okCount++ === 0) console.log(`Görüşme aracı (TURN) hazır: ${list.map((x) => x.urls.length).reduce((a, b) => a + b, 0)} adres`);
+    } catch (e) {
+      turn.failAt = Date.now();
+      turn.error = String((e && e.name === 'TimeoutError') ? 'zaman asimi' : (e && e.message) || e).slice(0, 120);
+      console.warn('Görüşme aracı (TURN) bilgisi alınamadı: ' + turn.error);
+    } finally {
+      turn.busy = null;
+    }
+  })();
+  return turn.busy;
+}
+
+// Eklentiye verilecek liste: sabit TURN + geçici şifreli TURN (eskiyse arka planda yenilenir).
+function iceNow() {
+  if (turnEnabled() && !turnFresh() && !turn.busy) refreshTurn();
+  return [...ICE, ...(turnFresh() ? turn.list : [])];
+}
+function turnStatus() {
+  if (!turnEnabled()) return ICE.length ? 'acik (sabit)' : 'kapali';
+  if (turnFresh()) return 'acik';
+  return turn.error ? 'hata: ' + turn.error.replace(/[^\x20-\x7e]/g, '') : 'hazirlaniyor';
+}
+if (turnEnabled()) {
+  refreshTurn();
+  setInterval(() => { if (!turnFresh() || Date.now() - turn.at > TURN_TTL * 500) refreshTurn(); }, 10 * 60 * 1000).unref();
+}
 // wait: birinin videosu 3 sn'den uzun takıldı, herkes onu bekliyor (durur)
 // resume: takılan kişinin videosu yüklendi, herkes birlikte devam eder
 const ACTIONS = new Set(['play', 'pause', 'seek', 'sync', 'tick', 'wait', 'resume']);
@@ -100,6 +180,13 @@ const INVITE_EN = {
   'Bu oda şu an kapalı': 'This room is closed right now',
   'Odada kimse kalmamış olabilir. Odayı kuran arkadaşından yeni bir davet linki iste.': 'Everyone may have left. Ask the host for a new invite link.',
   'BBwatch daveti': 'BBwatch invite', '🔑 Bu oda şifreli. Şifre linkte yoksa odayı kurandan iste.': '🔑 This room has a password. If the link does not include it, ask the host.',
+  '✓ BBwatch eklentin linki gördü, katılma sayfası açılıyor…': '✓ Your BBwatch extension saw the link, opening the join page…',
+  'Hâlâ bu sayfada mısın? BBwatch bu tarayıcıda linki göremedi:': 'Still on this page? BBwatch could not see the link in this browser:',
+  "Linki BBwatch'ın kurulu olduğu tarayıcıda aç: linki kopyala, o tarayıcının adres çubuğuna yapıştır. (WhatsApp gibi uygulamalar linki bilgisayarın varsayılan tarayıcısında açar.)": 'Open the link in the browser where BBwatch is installed: copy it and paste it into that browser\'s address bar. (Apps like WhatsApp open links in the default browser.)',
+  "Eklenti eski olabilir: eklentiler sayfasında BBwatch'ın sürümüne bak, odayı kuranla aynı olmalı. Değilse yeni <b>BBwatch-eklenti.zip</b>'i kur.": 'The extension may be old: check BBwatch\'s version on the extensions page, it must match the host\'s. If not, install the new <b>BBwatch-eklenti.zip</b>.',
+  "Eklentiler sayfasında BBwatch → <b>Ayrıntılar</b> → site erişimi <b>Tüm sitelerde</b> olmalı.": 'On the extensions page, BBwatch → <b>Details</b> → site access must be <b>On all sites</b>.',
+  'Aynı BBwatch iki kez kuruluysa eskisini kaldır.': 'If BBwatch is installed twice, remove the old one.',
+  "⚠️ BBwatch bu daveti okuyamadı. Eklentini güncelle (odayı kuranla aynı sürüm).": '⚠️ BBwatch could not read this invite. Update your extension (same version as the host).',
 };
 function invitePage(code, lang) {
   const L = (t) => (lang === 'en' && INVITE_EN[t]) || t;
@@ -124,6 +211,13 @@ function invitePage(code, lang) {
     <p class="room">${L('Oda')} <b>${esc(code)}</b> · ${info.count} ${L('kişi')}</p>
     ${film}
     <p class="wait">${L('BBwatch eklentin kuruluysa birkaç saniye içinde odaya katılıyorsun…')}</p>
+    <p class="seen">${L('✓ BBwatch eklentin linki gördü, katılma sayfası açılıyor…')}</p>
+    <p class="bad">${L("⚠️ BBwatch bu daveti okuyamadı. Eklentini güncelle (odayı kuranla aynı sürüm).")}</p>
+    <div class="late"><b>${L('Hâlâ bu sayfada mısın? BBwatch bu tarayıcıda linki göremedi:')}</b><ol>
+      <li>${L("Linki BBwatch'ın kurulu olduğu tarayıcıda aç: linki kopyala, o tarayıcının adres çubuğuna yapıştır. (WhatsApp gibi uygulamalar linki bilgisayarın varsayılan tarayıcısında açar.)")}</li>
+      <li>${L("Eklenti eski olabilir: eklentiler sayfasında BBwatch'ın sürümüne bak, odayı kuranla aynı olmalı. Değilse yeni <b>BBwatch-eklenti.zip</b>'i kur.")}</li>
+      <li>${L("Eklentiler sayfasında BBwatch → <b>Ayrıntılar</b> → site erişimi <b>Tüm sitelerde</b> olmalı.")}</li>
+      <li>${L('Aynı BBwatch iki kez kuruluysa eskisini kaldır.')}</li></ol></div>
     <div class="box">
       <b>${L('Eklenti kurulu değil mi?')}</b>
       <ol><li>${L("Odayı kuran arkadaşından <b>BBwatch-eklenti.zip</b>'i iste ve kur (README'de adım adım).")}</li>
@@ -140,7 +234,10 @@ main{max-width:460px;padding:28px;text-align:center}.logo{font-weight:800;font-s
 h1{font-size:21px;line-height:1.5}.av{display:inline-flex;width:38px;height:38px;border-radius:50%;align-items:center;justify-content:center;font-size:22px;vertical-align:middle}
 .room{color:#9aa}.film{background:#1f1f29;border-radius:10px;padding:12px}.film small{color:#9aa}.wait{color:#06d6a0}
 .box{margin-top:22px;border-top:1px solid #2a2a36;padding-top:14px;text-align:left;font-size:14px;color:#bbb}
-.btn{display:inline-block;margin-top:6px;padding:10px 14px;border-radius:8px;background:#2a2a36;color:#fff;text-decoration:none}</style></head>
+.btn{display:inline-block;margin-top:6px;padding:10px 14px;border-radius:8px;background:#2a2a36;color:#fff;text-decoration:none}
+.seen,.bad{display:none}.bb-ext .seen{display:block;color:#06d6a0}.bb-ext .wait,.bb-ext .late,.bb-ext-err .seen{display:none}.bb-ext-err .bad{display:block;color:#ffd166}
+.late{text-align:left;font-size:14px;color:#ffd166;background:#2a2418;border-radius:10px;padding:2px 14px;max-height:0;opacity:0;overflow:hidden;animation:late 0s 8s forwards}
+@keyframes late{to{max-height:700px;opacity:1;padding:10px 14px}}</style></head>
 <body><main><div class="logo">BB<span>watch</span></div>${body}</main>
 <script type="application/json" id="bbwatch-invite">${json}</script></body></html>`;
 }
@@ -165,7 +262,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
-  res.end(`BBwatch sunucusu calisiyor · surum ${VERSION}`);
+  res.end(`BBwatch sunucusu calisiyor · surum ${VERSION} · gorusme araci (TURN): ${turnStatus()}`);
 });
 server.on('clientError', (err, socket) => { try { socket.destroy(); } catch {} });
 // Görüşme kurulurken giden bağlantı tarifleri (SDP) birkaç KB olabilir.
@@ -562,7 +659,7 @@ function onMessage(ws, raw) {
       room.clients.add(ws);
       if (room.leader == null || (old && room.leader === old.id)) room.leader = ws.id;
 
-      send(ws, { type: 'welcome', me: profileOf(ws), room: code, version: VERSION, ice: ICE, vseq: room.vseq || 0, features: ['seq'] });
+      send(ws, { type: 'welcome', me: profileOf(ws), room: code, version: VERSION, ice: iceNow(), vseq: room.vseq || 0, features: ['seq'] });
       if (room.history.length) {
         const mine = ownerKey(ws);
         const now = Date.now();
@@ -593,6 +690,13 @@ function onMessage(ws, raw) {
         leave(ws, 'left');
         return;
 
+      case 'get-ice': { // görüşmeye girerken taze aracı sunucu şifresi
+        if (!allow(ws, 'getIce', 6, 60000)) return;
+        const reply = () => { if (ws.readyState === 1) send(ws, { type: 'ice', ice: iceNow() }); };
+        if (turnEnabled() && !turnFresh()) refreshTurn().then(reply); else reply();
+        return;
+      }
+
       case 'profile': {
         if (!allow(ws, 'profile', 6, 30000)) return; // sohbet "ismini değiştirdi" ile dolmasın
         const before = profileOf(ws);
@@ -602,7 +706,7 @@ function onMessage(ws, raw) {
         ws.avatar = avatar;
         ws.color = color;
         ws.name = name;
-        send(ws, { type: 'welcome', me: profileOf(ws), room: ws.roomCode, version: VERSION, ice: ICE });
+        send(ws, { type: 'welcome', me: profileOf(ws), room: ws.roomCode, version: VERSION, ice: iceNow() });
         const parts = [];
         if (name !== before.name) parts.push(`ismini "${name}" olarak`);
         if (avatar !== before.avatar) parts.push(`emojisini ${avatar} olarak`);
